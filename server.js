@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import Stripe from 'stripe';
 
@@ -8,54 +9,99 @@ dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+
+if (!process.env.STRIPE_SECRET_KEY) {
+  console.error('WARNING: STRIPE_SECRET_KEY not set. Stripe endpoints will fail.');
+}
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || 'sk_test_placeholder');
 
-// Middleware
+// Security middleware
 app.use(helmet());
-app.use(cors());
-app.use(express.json());
+app.use(cors({
+  origin: process.env.ALLOWED_ORIGINS
+    ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
+    : ['http://localhost:5000'],
+  credentials: true,
+}));
+
+// Rate limiting
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const trackLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/api/', apiLimiter);
+
+app.use(express.json({ limit: '1mb' }));
+
+// Admin API key middleware - all analytics routes require authentication
+function requireAdminKey(req, res, next) {
+  const adminKey = process.env.ADMIN_API_KEY;
+  if (!adminKey) {
+    return res.status(503).json({ error: 'Admin access not configured' });
+  }
+  const provided = req.headers['x-admin-key'] || req.headers.authorization?.replace('Bearer ', '');
+  if (!provided || provided !== adminKey) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+}
 
 // In-memory analytics store (use database in production)
 const analytics = {
   revenue: {
     total: 0,
     monthly: {},
-    byService: {}
+    byService: {},
   },
   subscriptions: {
     active: 0,
     churned: 0,
-    mrr: 0
+    mrr: 0,
   },
   customers: {
     total: 0,
     new: 0,
-    ltv: 0
-  }
+    ltv: 0,
+  },
 };
 
 // ============================================================================
 // REVENUE TRACKING
 // ============================================================================
 
-app.post('/api/analytics/revenue/track', async (req, res) => {
+app.post('/api/analytics/revenue/track', requireAdminKey, trackLimiter, async (req, res) => {
   try {
-    const { amount, service, customerId, metadata } = req.body;
+    const { amount, service, customerId } = req.body;
+
+    if (typeof amount !== 'number' || amount < 0 || amount > 1_000_000) {
+      return res.status(400).json({ error: 'Invalid amount' });
+    }
+    if (!service || typeof service !== 'string' || service.length > 100) {
+      return res.status(400).json({ error: 'Invalid service name' });
+    }
 
     analytics.revenue.total += amount;
 
     const month = new Date().toISOString().slice(0, 7);
     analytics.revenue.monthly[month] = (analytics.revenue.monthly[month] || 0) + amount;
-
     analytics.revenue.byService[service] = (analytics.revenue.byService[service] || 0) + amount;
 
     res.json({
       success: true,
       message: 'Revenue tracked successfully',
-      newTotal: analytics.revenue.total
+      newTotal: analytics.revenue.total,
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Revenue track error');
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -63,9 +109,8 @@ app.post('/api/analytics/revenue/track', async (req, res) => {
 // METRICS DASHBOARD
 // ============================================================================
 
-app.get('/api/analytics/dashboard', async (req, res) => {
+app.get('/api/analytics/dashboard', requireAdminKey, async (req, res) => {
   try {
-    // Calculate key metrics
     const currentMonth = new Date().toISOString().slice(0, 7);
     const lastMonth = new Date(new Date().setMonth(new Date().getMonth() - 1)).toISOString().slice(0, 7);
 
@@ -78,7 +123,7 @@ app.get('/api/analytics/dashboard', async (req, res) => {
         total: analytics.revenue.total,
         mrr: currentMRR,
         growth: `${growth}%`,
-        byService: analytics.revenue.byService
+        byService: analytics.revenue.byService,
       },
       subscriptions: {
         active: analytics.subscriptions.active,
@@ -86,16 +131,17 @@ app.get('/api/analytics/dashboard', async (req, res) => {
         mrr: analytics.subscriptions.mrr,
         churnRate: analytics.subscriptions.active > 0
           ? (analytics.subscriptions.churned / analytics.subscriptions.active * 100).toFixed(2) + '%'
-          : '0%'
+          : '0%',
       },
       customers: {
         total: analytics.customers.total,
         new: analytics.customers.new,
-        ltv: analytics.customers.ltv
-      }
+        ltv: analytics.customers.ltv,
+      },
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Dashboard error');
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -103,17 +149,22 @@ app.get('/api/analytics/dashboard', async (req, res) => {
 // STRIPE INTEGRATION
 // ============================================================================
 
-app.get('/api/analytics/stripe/revenue', async (req, res) => {
+app.get('/api/analytics/stripe/revenue', requireAdminKey, async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
 
-    const charges = await stripe.charges.list({
-      created: {
-        gte: startDate ? Math.floor(new Date(startDate).getTime() / 1000) : Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000),
-        lte: endDate ? Math.floor(new Date(endDate).getTime() / 1000) : Math.floor(Date.now() / 1000)
-      },
-      limit: 100
-    });
+    const gte = startDate
+      ? Math.floor(new Date(String(startDate)).getTime() / 1000)
+      : Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000);
+    const lte = endDate
+      ? Math.floor(new Date(String(endDate)).getTime() / 1000)
+      : Math.floor(Date.now() / 1000);
+
+    if (isNaN(gte) || isNaN(lte) || gte > lte) {
+      return res.status(400).json({ error: 'Invalid date range' });
+    }
+
+    const charges = await stripe.charges.list({ created: { gte, lte }, limit: 100 });
 
     const totalRevenue = charges.data
       .filter(charge => charge.paid)
@@ -127,20 +178,18 @@ app.get('/api/analytics/stripe/revenue', async (req, res) => {
         amount: c.amount / 100,
         currency: c.currency,
         created: new Date(c.created * 1000).toISOString(),
-        customer: c.customer
-      }))
+        customer: c.customer,
+      })),
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Stripe revenue error');
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.get('/api/analytics/stripe/subscriptions', async (req, res) => {
+app.get('/api/analytics/stripe/subscriptions', requireAdminKey, async (req, res) => {
   try {
-    const subscriptions = await stripe.subscriptions.list({
-      status: 'active',
-      limit: 100
-    });
+    const subscriptions = await stripe.subscriptions.list({ status: 'active', limit: 100 });
 
     const mrr = subscriptions.data.reduce((sum, sub) => {
       return sum + (sub.items.data[0]?.price?.unit_amount || 0) / 100;
@@ -156,11 +205,12 @@ app.get('/api/analytics/stripe/subscriptions', async (req, res) => {
         status: s.status,
         amount: (s.items.data[0]?.price?.unit_amount || 0) / 100,
         interval: s.items.data[0]?.price?.recurring?.interval,
-        created: new Date(s.created * 1000).toISOString()
-      }))
+        created: new Date(s.created * 1000).toISOString(),
+      })),
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Stripe subscriptions error');
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -168,11 +218,10 @@ app.get('/api/analytics/stripe/subscriptions', async (req, res) => {
 // OPTIMIZATION RECOMMENDATIONS
 // ============================================================================
 
-app.get('/api/analytics/optimize', async (req, res) => {
+app.get('/api/analytics/optimize', requireAdminKey, async (req, res) => {
   try {
     const recommendations = [];
 
-    // Analyze churn rate
     const churnRate = analytics.subscriptions.active > 0
       ? (analytics.subscriptions.churned / analytics.subscriptions.active * 100)
       : 0;
@@ -183,11 +232,10 @@ app.get('/api/analytics/optimize', async (req, res) => {
         priority: 'high',
         issue: `High churn rate: ${churnRate.toFixed(2)}%`,
         recommendation: 'Implement customer feedback surveys and improve onboarding',
-        potentialImpact: 'Reduce churn by 50% could increase MRR by $' + (analytics.subscriptions.mrr * 0.05).toFixed(2)
+        potentialImpact: 'Reduce churn by 50% could increase MRR by $' + (analytics.subscriptions.mrr * 0.05).toFixed(2),
       });
     }
 
-    // Analyze revenue distribution
     const services = Object.keys(analytics.revenue.byService);
     if (services.length > 0) {
       const topService = services.reduce((a, b) =>
@@ -202,12 +250,11 @@ app.get('/api/analytics/optimize', async (req, res) => {
           priority: 'medium',
           issue: `${concentration.toFixed(0)}% of revenue from ${topService}`,
           recommendation: 'Invest in marketing for underperforming services',
-          potentialImpact: 'Diversify revenue streams to reduce risk'
+          potentialImpact: 'Diversify revenue streams to reduce risk',
         });
       }
     }
 
-    // Growth analysis
     const currentMonth = new Date().toISOString().slice(0, 7);
     const lastMonth = new Date(new Date().setMonth(new Date().getMonth() - 1)).toISOString().slice(0, 7);
     const growth = analytics.revenue.monthly[lastMonth] > 0
@@ -220,7 +267,7 @@ app.get('/api/analytics/optimize', async (req, res) => {
         priority: 'high',
         issue: `Low growth rate: ${growth.toFixed(2)}%`,
         recommendation: 'Launch targeted marketing campaigns and referral programs',
-        potentialImpact: 'Increase growth to 15% monthly could add $' + (analytics.subscriptions.mrr * 0.15).toFixed(2) + ' MRR'
+        potentialImpact: 'Increase growth to 15% monthly could add $' + (analytics.subscriptions.mrr * 0.15).toFixed(2) + ' MRR',
       });
     }
 
@@ -232,11 +279,12 @@ app.get('/api/analytics/optimize', async (req, res) => {
         potentialMonthlyImpact: '$' + recommendations.reduce((sum, r) => {
           const match = r.potentialImpact.match(/\$(\d+\.?\d*)/);
           return sum + (match ? parseFloat(match[1]) : 0);
-        }, 0).toFixed(2)
-      }
+        }, 0).toFixed(2),
+      },
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Optimize error');
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -244,36 +292,25 @@ app.get('/api/analytics/optimize', async (req, res) => {
 // HEALTH & STATUS
 // ============================================================================
 
-app.get('/health', (req, res) => {
+app.get('/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/status', (req, res) => {
+app.get('/api/status', requireAdminKey, (_req, res) => {
   res.json({
     service: 'SFS Revenue Analytics',
     version: '1.0.0',
     status: 'operational',
     uptime: process.uptime(),
-    analytics: {
-      totalRevenue: analytics.revenue.total,
-      activeSubscriptions: analytics.subscriptions.active,
-      totalCustomers: analytics.customers.total
-    }
   });
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`\n════════════════════════════════════════════════════════════════`);
-  console.log(`   SFS Revenue Analytics & Optimization Engine`);
-  console.log(`   Running on port ${PORT}`);
-  console.log(`════════════════════════════════════════════════════════════════\n`);
-  console.log(`Endpoints:`);
-  console.log(`  • POST   /api/analytics/revenue/track`);
-  console.log(`  • GET    /api/analytics/dashboard`);
-  console.log(`  • GET    /api/analytics/stripe/revenue`);
-  console.log(`  • GET    /api/analytics/stripe/subscriptions`);
-  console.log(`  • GET    /api/analytics/optimize`);
-  console.log(`  • GET    /health`);
-  console.log(`  • GET    /api/status\n`);
+// Global error handler
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled error:', err.message || 'Unknown error');
+  res.status(err.status || 500).json({ error: 'Internal server error' });
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`SFS Revenue Analytics running on port ${PORT}`);
 });
