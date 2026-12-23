@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Real-time revenue tracking, analytics, and optimization engine for the SmartFlow Systems ecosystem. This service provides centralized revenue monitoring across all SFS services, Stripe integration for subscription metrics, and intelligent optimization recommendations. Features in-memory analytics with production-ready patterns for database integration.
+Real-time revenue tracking, analytics, and optimization engine for the SmartFlow Systems ecosystem. This service provides centralized revenue monitoring across all SFS services, Stripe integration for subscription metrics, and intelligent optimization recommendations. Features in-memory analytics with documented patterns for database integration.
 
 ## Technology Stack
 
@@ -18,7 +18,7 @@ Real-time revenue tracking, analytics, and optimization engine for the SmartFlow
 
 ### Database Strategy
 - **In-Memory Store:** Development and demo mode
-- **Production Ready:** Prisma/PostgreSQL patterns documented
+- **Database:** Prisma/PostgreSQL patterns documented
 - **Redis Cache:** Recommended for production optimization
 
 ## Key Files & Directories
